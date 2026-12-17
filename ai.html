@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ko"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>나의 AI</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--ink:#e9ebf0;--dim:#8b90a0;--me:#3d6bff;--line:#2a2e38}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+header b{font-size:18px}
+button{font:inherit;border:0;border-radius:10px;padding:10px 14px;background:var(--me);color:#fff;cursor:pointer;min-height:44px}
+button.g{background:var(--card);color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+#log{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.m{max-width:85%;padding:10px 14px;border-radius:14px;white-space:pre-wrap;word-break:break-word}
+.user{align-self:flex-end;background:var(--me);color:#fff}
+.bot{align-self:flex-start;background:var(--card)}
+.sys{align-self:center;color:var(--dim);font-size:14px;text-align:center}
+#setup{padding:16px;display:grid;gap:10px;border-bottom:1px solid var(--line)}
+select,input,textarea{font:inherit;font-size:16px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px;width:100%}
+progress{width:100%;height:10px}
+#f{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
+#q{resize:none}
+dialog{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:16px;width:min(92vw,480px)}
+dialog label{display:block;margin:10px 0 4px;color:var(--dim);font-size:14px}
+#mem li{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:4px 0}
+#mem button{min-height:32px;padding:4px 10px}
+.row{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+</style></head><body>
+
+<header><b id="title">나의 AI</b><button class="g" id="setBtn">설정</button></header>
+
+<div id="setup">
+  <select id="size">
+    <option value="0.5B">가벼운 뇌 (0.5B, 약 0.4GB) - 빠름, 덜 똑똑함</option>
+    <option value="1.5B" selected>보통 뇌 (1.5B, 약 1GB) - 추천</option>
+    <option value="3B">큰 뇌 (3B, 약 2GB) - 고사양 기기만</option>
+  </select>
+  <button id="start">AI 깨우기</button>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <div id="stat" class="sys">처음 한 번은 모델을 내려받아요. 와이파이에서 하세요.</div>
+</div>
+
+<main id="log"></main>
+
+<form id="f"><textarea id="q" rows="1" placeholder="메시지 입력 ('기억해: ...' 라고 하면 기억해요)" disabled></textarea><button id="send" disabled>보내기</button></form>
+
+<dialog id="dlg">
+  <b>설정</b>
+  <label>AI 이름</label><input id="nm">
+  <label>성격 / 말투</label><textarea id="ps" rows="3"></textarea>
+  <label>기억하고 있는 것</label><ul id="mem"></ul>
+  <div class="row"><button id="ok">저장</button><button class="g" id="clr">대화 지우기</button><button class="g" id="cls">닫기</button></div>
+</dialog>
+
+<script type="module">
+import * as webllm from "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
+const $ = id => document.getElementById(id);
+
+// ---- 저장소: 이름, 성격, 기억, 대화 기록 ----
+let S = { name: "루나", persona: "친절한 친구처럼 짧고 자연스럽게, 항상 한국어로 대답한다.", mem: [], chat: [] };
+try { Object.assign(S, JSON.parse(localStorage.getItem("myai")) || {}); } catch {}
+const save = () => { try { localStorage.setItem("myai", JSON.stringify(S)); } catch {} };
+
+let engine = null, busy = false;
+
+// ---- 화면에 말풍선 추가 ----
+function bubble(role, text) {
+  const d = document.createElement("div");
+  d.className = "m " + role;
+  d.textContent = text;
+  $("log").append(d);
+  $("log").scrollTop = $("log").scrollHeight;
+  return d;
+}
+function redraw() {
+  $("title").textContent = S.name;
+  $("log").innerHTML = "";
+  S.chat.forEach(m => bubble(m.role === "user" ? "user" : "bot", m.content));
+}
+
+// ---- AI에게 보낼 "뇌 설정" (성격 + 기억) ----
+function systemPrompt() {
+  let p = `너의 이름은 ${S.name}이다. ${S.persona}`;
+  if (S.mem.length) p += "\n사용자에 대해 기억하는 것:\n" + S.mem.map(x => "- " + x).join("\n");
+  return p;
+}
+
+// ---- AI 깨우기 (모델 내려받고 불러오기) ----
+$("start").onclick = async () => {
+  if (!navigator.gpu) return $("stat").textContent = "이 브라우저는 WebGPU를 지원하지 않아요. 최신 크롬으로 열어 주세요.";
+  const ad = await navigator.gpu.requestAdapter();
+  if (!ad) return $("stat").textContent = "이 기기의 그래픽 칩을 쓸 수 없어요.";
+  const q = ad.features.has("shader-f16") ? "q4f16_1" : "q4f32_1";
+  const id = `Qwen2.5-${$("size").value}-Instruct-${q}-MLC`;
+  $("start").disabled = true; $("bar").hidden = false;
+  try {
+    engine = await webllm.CreateMLCEngine(id, {
+      initProgressCallback: r => { $("bar").value = r.progress; $("stat").textContent = r.text; }
+    });
+    $("setup").hidden = true;
+    $("q").disabled = $("send").disabled = false;
+    if (!S.chat.length) bubble("sys", `${S.name}가 깨어났어요. 말을 걸어 보세요!`);
+  } catch (e) {
+    $("stat").textContent = "실패: " + e.message + " (더 작은 뇌를 골라 보세요)";
+    $("start").disabled = false;
+  }
+};
+
+// ---- 메시지 보내기 ----
+$("f").onsubmit = async e => {
+  e.preventDefault();
+  if (busy) return engine.interruptGenerate();
+  const text = $("q").value.trim();
+  if (!text) return;
+  $("q").value = "";
+
+  // "기억해: ..." 라고 하면 장기 기억에 저장
+  const m = text.match(/^기억해(?:줘)?[:\s]\s*(.+)/);
+  if (m) { S.mem.push(m[1]); save(); }
+
+  S.chat.push({ role: "user", content: text });
+  bubble("user", text);
+  const out = bubble("bot", "…");
+
+  busy = true; $("send").textContent = "정지";
+  let reply = "";
+  try {
+    const stream = await engine.chat.completions.create({
+      messages: [{ role: "system", content: systemPrompt() }, ...S.chat.slice(-16)],
+      stream: true, temperature: 0.7
+    });
+    for await (const c of stream) {
+      reply += c.choices[0]?.delta?.content || "";
+      out.textContent = reply;
+      $("log").scrollTop = $("log").scrollHeight;
+    }
+  } catch (err) { reply = reply || "(오류: " + err.message + ")"; out.textContent = reply; }
+  S.chat.push({ role: "assistant", content: reply });
+  save();
+  busy = false; $("send").textContent = "보내기";
+};
+$("q").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); } };
+
+// ---- 설정 창 ----
+function drawMem() {
+  $("mem").innerHTML = S.mem.length ? "" : "<li>아직 없어요</li>";
+  S.mem.forEach((x, i) => {
+    const li = document.createElement("li");
+    li.textContent = x;
+    const b = document.createElement("button");
+    b.className = "g"; b.textContent = "삭제";
+    b.onclick = () => { S.mem.splice(i, 1); save(); drawMem(); };
+    li.append(b); $("mem").append(li);
+  });
+}
+$("setBtn").onclick = () => { $("nm").value = S.name; $("ps").value = S.persona; drawMem(); $("dlg").showModal(); };
+$("ok").onclick = () => { S.name = $("nm").value.trim() || S.name; S.persona = $("ps").value.trim(); save(); redraw(); $("dlg").close(); };
+$("clr").onclick = () => { S.chat = []; save(); redraw(); $("dlg").close(); };
+$("cls").onclick = () => $("dlg").close();
+
+redraw();
+</script>
+</body></html>
